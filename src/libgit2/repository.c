@@ -43,6 +43,53 @@
 bool git_repository__validate_ownership = true;
 bool git_repository__fsync_gitdir = false;
 
+#ifdef GIT_WIN32
+/*
+ * Characters that may not appear in a Windows path element, cf.
+ * https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
+ *
+ * This is safe to evaluate on UTF-8 bytes: every byte of a multibyte
+ * sequence is >= 0x80 and so is never classified as invalid.
+ */
+static bool is_valid_windows_path_element(unsigned char ch)
+{
+	if (ch < 0x20)
+		return false;
+
+	switch (ch) {
+	case '<':
+	case '>':
+	case ':':
+	case '"':
+	case '/':
+	case '\\':
+	case '|':
+	case '?':
+	case '*':
+		return false;
+	default:
+		return true;
+	}
+}
+
+/*
+ * A path that starts with a separator that is not followed by a valid
+ * path element (`//host/share`, `\\?\...`) is a UNC or device path and
+ * may refer to a non-local location.
+ */
+static bool is_nonlocal_windows_path(const char *path)
+{
+	return path &&
+		(path[0] == '/' || path[0] == '\\') &&
+		!is_valid_windows_path_element((unsigned char)path[1]);
+}
+
+static int validate_ownership_config(
+	bool *is_safe,
+	const char *path,
+	bool use_env);
+#endif
+
 static const struct {
     git_repository_item_t parent;
 	git_repository_item_t fallback;
@@ -547,6 +594,7 @@ static int read_gitfile(git_str *path_out, const char *file_path)
 {
 	int     error = 0;
 	git_str file = GIT_STR_INIT;
+	git_str safe_path = GIT_STR_INIT;
 	size_t  prefix_len = strlen(GIT_FILE_CONTENT_PREFIX);
 
 	GIT_ASSERT_ARG(path_out);
@@ -570,10 +618,44 @@ static int read_gitfile(git_str *path_out, const char *file_path)
 		const char *gitlink = git_str_cstr(&file) + prefix_len;
 		while (*gitlink && git__isspace(*gitlink)) gitlink++;
 
+#ifdef GIT_WIN32
+		/*
+		 * Resolving or probing a specially crafted UNC-style gitdir may
+		 * cause Windows to authenticate to a remote host. Require an
+		 * explicit safe.directory entry before touching that path.
+		 *
+		 * For a gitfile repository, safe.directory names the worktree,
+		 * not the target gitdir.
+		 */
+		if (git_repository__validate_ownership) {
+			bool is_safe = false;
+
+			if (is_nonlocal_windows_path(gitlink)) {
+				if ((error = git_fs_path_dirname_r(&safe_path, file_path)) < 0 ||
+				    (error = git_fs_path_to_dir(&safe_path)) < 0 ||
+				    (error = validate_ownership_config(&is_safe, safe_path.ptr, true)) < 0)
+					goto done;
+
+				if (!is_safe) {
+					git_error_set(
+					        GIT_ERROR_CONFIG,
+					        "repository path '%s' may refer to a non-local directory",
+					        gitlink);
+					error = GIT_EOWNER;
+					goto done;
+				}
+			}
+		}
+#endif
+
 		error = git_fs_path_prettify_dir(
 			path_out, gitlink, git_str_cstr(path_out));
 	}
 
+#ifdef GIT_WIN32
+done:
+#endif
+	git_str_dispose(&safe_path);
 	git_str_dispose(&file);
 	return error;
 }
@@ -692,6 +774,20 @@ static int validate_ownership_path(bool *is_safe, const char *path)
 		GIT_FS_PATH_USER_IS_ADMINISTRATOR |
 		GIT_FS_PATH_OWNER_RUNNING_SUDO;
 	int error = 0;
+
+#ifdef GIT_WIN32
+	/*
+	 * Do not ask the Windows filesystem for ownership information on
+	 * non-local paths. Apart from being generally unsuitable as trusted
+	 * repositories, doing so may leak Windows authentication material.
+	 * The caller will still consult safe.directory after this returns
+	 * "unsafe".
+	 */
+	if (is_nonlocal_windows_path(path)) {
+		*is_safe = false;
+		return 0;
+	}
+#endif
 
 	if (path)
 		error = git_fs_path_owner_is(is_safe, path, owner_level);
